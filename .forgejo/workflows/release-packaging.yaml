@@ -612,6 +612,11 @@ jobs:
           INPUT_RELEASE_BODY: ${{ env.RELEASE_BODY }}
         run: |
           set -euo pipefail
+          release_temp="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/rtsp-release.XXXXXXXX")"
+          trap 'rm -rf -- "$release_temp" || echo "warning: could not remove release API staging" >&2' EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          export TMPDIR="$release_temp"
 
           api_url="${FORGEJO_API_URL:-${GITHUB_API_URL:?Missing Forgejo API URL}}"
           repository="${FORGEJO_REPOSITORY:-${GITHUB_REPOSITORY:?Missing repository name}}"
@@ -756,6 +761,11 @@ jobs:
           GITHUB_MIRROR_REPOSITORY: ${{ env.GITHUB_MIRROR_REPOSITORY }}
         run: |
           set -euo pipefail
+          release_temp="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/rtsp-release.XXXXXXXX")"
+          trap 'rm -rf -- "$release_temp" || echo "warning: could not remove release API staging" >&2' EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          export TMPDIR="$release_temp"
 
           github_repository="${GITHUB_MIRROR_REPOSITORY:?Missing GitHub mirror repository}"
           github_owner="${github_repository%%/*}"
@@ -950,6 +960,11 @@ jobs:
           INPUT_RELEASE_BODY: ${{ env.RELEASE_BODY }}
         run: |
           set -euo pipefail
+          release_temp="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/rtsp-release.XXXXXXXX")"
+          trap 'rm -rf -- "$release_temp" || echo "warning: could not remove release API staging" >&2' EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          export TMPDIR="$release_temp"
 
           github_repository="${GITHUB_MIRROR_REPOSITORY:?Missing GitHub mirror repository}"
           owner="${github_repository%%/*}"
