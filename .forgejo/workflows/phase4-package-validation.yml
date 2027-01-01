@@ -1,0 +1,569 @@
+name: Phase four RTSP Viewer package validation
+'on':
+  push:
+    branches:
+    - ci/phase4-package-validation
+permissions:
+  contents: read
+jobs:
+  package:
+    name: Package ${{ matrix.package.name }}
+    runs-on: ${{ matrix.package.runs_on }}
+    strategy:
+      fail-fast: false
+      matrix:
+        package:
+        - name: macOS
+          runs_on: macos-latest
+          build_shell: bash
+          required_tools: base64 curl git jq node npm cargo rustup lipo codesign
+          prepare_checkout_command: |
+            set -euo pipefail
+            for tool in base64 git; do
+              if ! command -v "$tool" >/dev/null 2>&1; then
+                echo "Missing required checkout tool: ${tool}. Install Xcode Command Line Tools or provide ${tool} on the macOS runner PATH." >&2
+                exit 1
+              fi
+            done
+          setup_command: |
+            set -euo pipefail
+            for path_entry in "${HOME}/.cargo/bin" /opt/homebrew/bin /usr/local/bin; do
+              if [ -d "$path_entry" ]; then
+                export PATH="${path_entry}:${PATH}"
+                echo "$path_entry" >> "${GITHUB_PATH:-/tmp/github_path}"
+              fi
+            done
+            for tool in node npm cargo rustup lipo codesign jq; do
+              if ! command -v "$tool" >/dev/null 2>&1; then
+                echo "Missing required macOS build tool after PATH bootstrap: ${tool}" >&2
+                echo "Host-mode Forgejo runners may need ${HOME}/.cargo/bin, /opt/homebrew/bin, or /usr/local/bin added to the service environment." >&2
+                exit 1
+              fi
+            done
+            node_major="$(node -p 'process.versions.node.split(".")[0]')"
+            if [ "$node_major" -ne 24 ]; then
+              echo "Node.js 24 LTS is required for release builds; found Node.js $(node --version)." >&2
+              exit 1
+            fi
+          build_command: |
+            set -euo pipefail
+            for path_entry in "${HOME}/.cargo/bin" /opt/homebrew/bin /usr/local/bin; do
+              if [ -d "$path_entry" ]; then
+                export PATH="${path_entry}:${PATH}"
+              fi
+            done
+            ./build-helpers/mac/build-app.sh
+            mkdir -p dist/releases
+            rm -f dist/releases/rtsp-viewer-macos-app.zip
+            ditto -c -k --sequesterRsrc --keepParent "dist/macos/RTSP Viewer.app" "dist/releases/rtsp-viewer-macos-app.zip"
+          artifact_paths: dist/releases/rtsp-viewer-macos-app.zip
+        - name: Windows
+          runs_on: ubuntu-22.04
+          build_shell: bash
+          required_tools: base64 cargo cargo-tauri cargo-xwin curl git jq makensis
+            node npm rustup zip clang-cl llvm-rc lld-link
+          prepare_checkout_command: |
+            set -euo pipefail
+            missing_tools=""
+            for tool in base64 curl git jq; do
+              if ! command -v "$tool" >/dev/null 2>&1; then
+                missing_tools="${missing_tools} ${tool}"
+              fi
+            done
+            if [ -n "$missing_tools" ]; then
+              apt_get="apt-get"
+              if command -v sudo >/dev/null 2>&1; then
+                apt_get="sudo apt-get"
+              fi
+              $apt_get update
+              $apt_get install -y --no-install-recommends ca-certificates coreutils curl git jq
+            fi
+            for tool in base64 curl git jq; do
+              if ! command -v "$tool" >/dev/null 2>&1; then
+                echo "Missing required checkout tool after bootstrap: ${tool}" >&2
+                exit 1
+              fi
+            done
+          setup_command: |
+            set -euo pipefail
+            apt_get="apt-get"
+            tee_cmd="tee"
+            install_cmd="install"
+            chmod_cmd="chmod"
+            tool_shim_dir="${HOME}/.local/bin"
+            if command -v sudo >/dev/null 2>&1; then
+              apt_get="sudo apt-get"
+              tee_cmd="sudo tee"
+              install_cmd="sudo install"
+              chmod_cmd="sudo chmod"
+            fi
+
+            mkdir -p "${tool_shim_dir}"
+            export PATH="${tool_shim_dir}:${HOME}/.cargo/bin:${PATH}"
+            echo "${tool_shim_dir}" >> "${GITHUB_PATH:-/tmp/github_path}"
+
+            link_versioned_tool() {
+              tool_name="$1"
+              for candidate in "/usr/bin/${tool_name}-"* "/usr/local/bin/${tool_name}-"*; do
+                if [ -x "${candidate}" ]; then
+                  ln -sf "${candidate}" "${tool_shim_dir}/${tool_name}"
+                  return 0
+                fi
+              done
+              return 1
+            }
+
+            link_tool_alias() {
+              alias_name="$1"
+              target_name="$2"
+              target_path="$(command -v "${target_name}" 2>/dev/null || true)"
+              if [ -n "${target_path}" ] && [ -x "${target_path}" ]; then
+                ln -sf "${target_path}" "${tool_shim_dir}/${alias_name}"
+                return 0
+              fi
+              return 1
+            }
+
+            # Install the host-side toolchain required for the Windows cross-build.
+            $apt_get update
+            $apt_get install -y --no-install-recommends \
+              build-essential \
+              ca-certificates \
+              clang \
+              coreutils \
+              curl \
+              git \
+              gnupg \
+              jq \
+              lld \
+              llvm \
+              nsis \
+              zip
+
+            needs_node=1
+            if command -v node >/dev/null 2>&1; then
+              node_major="$(node -p 'process.versions.node.split(".")[0]')"
+              if [ "$node_major" -eq 24 ]; then
+                needs_node=0
+              fi
+            fi
+            if [ "$needs_node" -eq 1 ]; then
+              $install_cmd -d -m 0755 /etc/apt/keyrings
+              curl --proto '=https' --tlsv1.2 -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
+                | gpg --dearmor \
+                | $tee_cmd /etc/apt/keyrings/nodesource.gpg >/dev/null
+              $chmod_cmd a+r /etc/apt/keyrings/nodesource.gpg
+              echo 'deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_24.x nodistro main' \
+                | $tee_cmd /etc/apt/sources.list.d/nodesource.list >/dev/null
+              $apt_get update
+              $apt_get install -y --no-install-recommends nodejs
+            fi
+
+            if ! command -v cargo >/dev/null 2>&1 || ! command -v rustup >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
+                | sh -s -- -y --profile minimal --default-toolchain stable
+              echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH:-/tmp/github_path}"
+              export PATH="${HOME}/.cargo/bin:${PATH}"
+            fi
+            rustup default stable
+            rustup target add x86_64-pc-windows-msvc
+            if ! command -v cargo-xwin >/dev/null 2>&1; then
+              cargo install --locked cargo-xwin
+            fi
+            if ! command -v llvm-rc >/dev/null 2>&1; then
+              link_versioned_tool llvm-rc || true
+            fi
+            if ! command -v lld-link >/dev/null 2>&1; then
+              link_versioned_tool lld-link || true
+            fi
+            if ! command -v clang-cl >/dev/null 2>&1; then
+              link_versioned_tool clang-cl || true
+            fi
+            if ! command -v clang-cl >/dev/null 2>&1; then
+              link_tool_alias clang-cl clang || true
+            fi
+            tauri_version=""
+            if command -v cargo-tauri >/dev/null 2>&1; then
+              tauri_version="$(cargo tauri --version 2>/dev/null || true)"
+            fi
+            if ! printf '%s' "${tauri_version}" | grep -q '^tauri-cli 2\.'; then
+              cargo install --locked --force --version "^2" tauri-cli
+            fi
+            if ! command -v cargo-xwin >/dev/null 2>&1; then
+              echo "Missing cargo-xwin after installation." >&2
+              exit 1
+            fi
+            if ! command -v makensis >/dev/null 2>&1; then
+              echo "Missing NSIS compiler after installation: makensis" >&2
+              exit 1
+            fi
+            if ! command -v llvm-rc >/dev/null 2>&1; then
+              echo "Missing LLVM resource compiler after installation: llvm-rc" >&2
+              exit 1
+            fi
+            if ! command -v clang-cl >/dev/null 2>&1; then
+              echo "Missing clang-cl after installation." >&2
+              exit 1
+            fi
+            node_major="$(node -p 'process.versions.node.split(".")[0]')"
+            if [ "$node_major" -ne 24 ]; then
+              echo "Node.js 24 LTS is required for release builds; found Node.js $(node --version)." >&2
+              exit 1
+            fi
+          build_command: |
+            set -euo pipefail
+            export PATH="${HOME}/.cargo/bin:${PATH}"
+
+            npm --prefix ui ci
+            npm --prefix ui run build
+
+            export XWIN_CACHE_DIR="${XWIN_CACHE_DIR:-${HOME}/.cache/xwin}"
+            cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+            cargo tauri build \
+              --ci \
+              --bundles nsis \
+              --config src-tauri/tauri.windows.conf.json \
+              --runner cargo-xwin \
+              --target x86_64-pc-windows-msvc
+
+            windows_artifact_roots=()
+            for artifact_root in target src-tauri/target; do
+              if [ -d "${artifact_root}" ]; then
+                windows_artifact_roots+=("${artifact_root}")
+              fi
+            done
+            if [ "${#windows_artifact_roots[@]}" -eq 0 ]; then
+              echo "Windows MSVC cross-build did not produce a target directory to inspect." >&2
+              exit 1
+            fi
+
+            echo "Windows executable candidates:"
+            find "${windows_artifact_roots[@]}" \
+              -type f \
+              -name '*.exe' \
+              ! -path '*/deps/*' \
+              ! -path '*/bundle/*' \
+              -print | sort
+
+            windows_release_bin="target/x86_64-pc-windows-msvc/release/RTSP Viewer.exe"
+            if [ ! -f "${windows_release_bin}" ]; then
+              echo "Windows MSVC cross-build did not produce ${windows_release_bin}." >&2
+              echo "All generated Windows executables:" >&2
+              find "${windows_artifact_roots[@]}" -type f -name '*.exe' -print | sort >&2
+              exit 1
+            fi
+            echo "Selected executable: ${windows_release_bin}"
+
+            echo "Searching for WebView2Loader.dll"
+            find "${windows_artifact_roots[@]}" -type f -name 'WebView2Loader.dll' -print | sort
+            windows_webview2_loader="$(find "${windows_artifact_roots[@]}" \
+              -type f \
+              -path '*/out/x64/WebView2Loader.dll' \
+              -print | sort | sed -n '1p')"
+            if [ -z "${windows_webview2_loader}" ]; then
+              windows_webview2_loader="$(find "${windows_artifact_roots[@]}" \
+                -type f \
+                -name 'WebView2Loader.dll' \
+                -print | sort | sed -n '1p')"
+            fi
+            if [ -z "${windows_webview2_loader}" ] || [ ! -f "${windows_webview2_loader}" ]; then
+              echo "Windows MSVC cross-build did not produce WebView2Loader.dll." >&2
+              exit 1
+            fi
+            echo "Selected WebView2 loader: ${windows_webview2_loader}"
+
+            echo "Bundle directories:"
+            find "${windows_artifact_roots[@]}" -type d -path '*/bundle/*' -print | sort
+            echo "Bundle files:"
+            find "${windows_artifact_roots[@]}" -type f -path '*/bundle/*' -print | sort
+
+            echo "Searching for NSIS installers"
+            find "${windows_artifact_roots[@]}" -type f -path '*/bundle/nsis/*.exe' -print | sort
+            windows_installer="$(find "${windows_artifact_roots[@]}" -type f -path '*/bundle/nsis/*.exe' -print | sort | sed -n '1p')"
+            if [ -z "${windows_installer}" ] || [ ! -f "${windows_installer}" ]; then
+              echo "Windows NSIS cross-build did not produce an installer executable." >&2
+              exit 1
+            fi
+            echo "Selected NSIS installer: ${windows_installer}"
+
+            mkdir -p dist/releases
+            windows_output_dir="dist/windows/amd64"
+            rm -rf "${windows_output_dir}"
+            mkdir -p "${windows_output_dir}"
+            install -m 0755 "${windows_release_bin}" "${windows_output_dir}/rtsp-viewer.exe"
+            install -m 0644 "${windows_webview2_loader}" "${windows_output_dir}/WebView2Loader.dll"
+            rm -f dist/releases/rtsp-viewer-windows-amd64-portable.zip
+            zip -j dist/releases/rtsp-viewer-windows-amd64-portable.zip \
+              "${windows_output_dir}/rtsp-viewer.exe" \
+              "${windows_output_dir}/WebView2Loader.dll"
+            install -m 0755 "${windows_installer}" dist/releases/rtsp-viewer-windows-amd64-installer.exe
+          artifact_paths: dist/releases/rtsp-viewer-windows-amd64-portable.zip dist/releases/rtsp-viewer-windows-amd64-installer.exe
+        - name: Linux AppImage
+          runs_on: ubuntu-latest
+          build_shell: bash
+          required_tools: base64 cargo curl file git jq mksquashfs node npm rustup
+            tar zip
+          prepare_checkout_command: |
+            set -euo pipefail
+            missing_tools=""
+            for tool in base64 curl git jq; do
+              if ! command -v "$tool" >/dev/null 2>&1; then
+                missing_tools="${missing_tools} ${tool}"
+              fi
+            done
+            if [ -n "$missing_tools" ]; then
+              apt_get="apt-get"
+              if command -v sudo >/dev/null 2>&1; then
+                apt_get="sudo apt-get"
+              fi
+              $apt_get update
+              $apt_get install -y --no-install-recommends ca-certificates coreutils curl git jq
+            fi
+            for tool in base64 curl git jq; do
+              if ! command -v "$tool" >/dev/null 2>&1; then
+                echo "Missing required checkout tool after bootstrap: ${tool}" >&2
+                exit 1
+              fi
+            done
+          setup_command: |
+            set -euo pipefail
+            apt_get="apt-get"
+            tee_cmd="tee"
+            install_cmd="install"
+            chmod_cmd="chmod"
+            if command -v sudo >/dev/null 2>&1; then
+              apt_get="sudo apt-get"
+              tee_cmd="sudo tee"
+              install_cmd="sudo install"
+              chmod_cmd="sudo chmod"
+            fi
+
+            export PATH="${HOME}/.cargo/bin:${PATH}"
+
+            # Tauri 2.x uses the WebKitGTK 4.1 / libsoup3 stack on Linux.
+            $apt_get update
+            $apt_get install -y --no-install-recommends \
+              build-essential \
+              ca-certificates \
+              clang \
+              coreutils \
+              curl \
+              file \
+              git \
+              gnupg \
+              jq \
+              libayatana-appindicator3-dev \
+              libgtk-3-dev \
+              libssl-dev \
+              libwebkit2gtk-4.1-dev \
+              librsvg2-dev \
+              squashfs-tools \
+              pkg-config \
+              tar \
+              zip
+
+            needs_node=1
+            if command -v node >/dev/null 2>&1; then
+              node_major="$(node -p 'process.versions.node.split(".")[0]')"
+              if [ "$node_major" -eq 24 ]; then
+                needs_node=0
+              fi
+            fi
+            if [ "$needs_node" -eq 1 ]; then
+              $install_cmd -d -m 0755 /etc/apt/keyrings
+              curl --proto '=https' --tlsv1.2 -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
+                | gpg --dearmor \
+                | $tee_cmd /etc/apt/keyrings/nodesource.gpg >/dev/null
+              $chmod_cmd a+r /etc/apt/keyrings/nodesource.gpg
+              echo 'deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_24.x nodistro main' \
+                | $tee_cmd /etc/apt/sources.list.d/nodesource.list >/dev/null
+              $apt_get update
+              $apt_get install -y --no-install-recommends nodejs
+            fi
+
+            if ! command -v cargo >/dev/null 2>&1 || ! command -v rustup >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
+                | sh -s -- -y --profile minimal --default-toolchain stable
+              echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH:-/tmp/github_path}"
+              export PATH="${HOME}/.cargo/bin:${PATH}"
+            fi
+            rustup default stable
+            node_major="$(node -p 'process.versions.node.split(".")[0]')"
+            if [ "$node_major" -ne 24 ]; then
+              echo "Node.js 24 LTS is required for release builds; found Node.js $(node --version)." >&2
+              exit 1
+            fi
+          build_command: |
+            set -euo pipefail
+            export PATH="${HOME}/.cargo/bin:${PATH}"
+
+            npm --prefix ui ci
+            npm --prefix ui run build
+
+            cargo build --locked --release -p rtsp_viewer_tauri
+
+            linux_release_bin="target/release/rtsp_viewer_tauri"
+            if [ ! -f "${linux_release_bin}" ]; then
+              echo "Linux release build did not produce ${linux_release_bin}." >&2
+              exit 1
+            fi
+
+            version="$(cargo pkgid -p rtsp_viewer_tauri | sed 's/.*@//')"
+            mkdir -p dist/releases
+            package_root="dist/linux/rtsp-viewer-${version}-linux-x86_64"
+            rm -rf "${package_root}"
+            mkdir -p "${package_root}"
+            install -m 0755 "${linux_release_bin}" "${package_root}/rtsp_viewer_tauri"
+            install -m 0644 LICENSE "${package_root}/LICENSE"
+            install -m 0644 build-helpers/linux/runtime-notes.txt "${package_root}/README-linux.txt"
+            tar -C dist/linux -czf "dist/linux/$(basename "${package_root}").tar.gz" "$(basename "${package_root}")"
+
+            rm -rf dist/linux/packages/appimage
+            ./build-helpers/linux/build-package.sh x86_64 appimage
+
+            linux_appimage="$(find dist/linux/packages/appimage -maxdepth 1 -type f -name '*.AppImage' | head -n 1)"
+            if [ -z "${linux_appimage}" ] || [ ! -f "${linux_appimage}" ]; then
+              echo "Linux AppImage packaging did not produce an AppImage artifact." >&2
+              exit 1
+            fi
+
+            install -m 0755 "${linux_appimage}" dist/releases/rtsp-viewer-linux-x86_64.AppImage
+          artifact_paths: dist/releases/rtsp-viewer-linux-x86_64.AppImage
+    steps:
+    - name: Prepare checkout runtime
+      shell: ${{ matrix.package.build_shell }}
+      run: |
+        ${{ matrix.package.prepare_checkout_command }}
+    - name: Check out repository
+      shell: bash
+      env:
+        FORGEJO_TOKEN: ${{ forgejo.token }}
+      run: |
+        set -euo pipefail
+
+        for tool in base64 git; do
+          if ! command -v "$tool" >/dev/null 2>&1; then
+            echo "Missing required checkout tool: ${tool}" >&2
+            exit 1
+          fi
+        done
+
+        server_url="${FORGEJO_SERVER_URL:-${GITHUB_SERVER_URL:-}}"
+        repository="${FORGEJO_REPOSITORY:-${GITHUB_REPOSITORY:-}}"
+        ref="${FORGEJO_REF:-${GITHUB_REF:-}}"
+        sha="${FORGEJO_SHA:-${GITHUB_SHA:-}}"
+        token="${FORGEJO_TOKEN:-${GITHUB_TOKEN:-}}"
+
+        if [ -z "$server_url" ]; then
+          echo "Missing Forgejo server URL." >&2
+          exit 1
+        fi
+
+        if [ -z "$repository" ]; then
+          echo "Missing repository name." >&2
+          exit 1
+        fi
+
+        case "$server_url" in
+          https://*) ;;
+          *)
+            echo "Repository server URL must use https: ${server_url}" >&2
+            exit 1
+            ;;
+        esac
+
+        remote_url="${server_url%/}/${repository}.git"
+        git init .
+        git remote remove origin >/dev/null 2>&1 || true
+        git remote add origin "$remote_url"
+
+        git_fetch() {
+          if [ -n "$token" ]; then
+            auth_header="$(printf 'x-access-token:%s' "$token" | base64 | tr -d '\n')"
+            git -c "http.${remote_url}.extraheader=AUTHORIZATION: basic ${auth_header}" "$@"
+          else
+            git "$@"
+          fi
+        }
+
+        if [ -n "$ref" ]; then
+          git_fetch fetch --force --tags --prune --depth=1 origin "+${ref}:${ref}"
+          git checkout --force --detach "$ref"
+        elif [ -n "$sha" ]; then
+          git_fetch fetch --force --tags --prune --depth=1 origin "$sha"
+          git checkout --force --detach "$sha"
+        else
+          echo "Missing both ref and sha for checkout." >&2
+          exit 1
+        fi
+
+        git submodule sync --recursive
+        git submodule update --init --recursive --depth=1
+    - name: Run environment setup
+      if: ${{ matrix.package.setup_command != '' }}
+      shell: ${{ matrix.package.build_shell }}
+      run: ${{ matrix.package.setup_command }}
+    - name: Validate packaging inputs
+      shell: bash
+      env:
+        ARTIFACT_PATHS: ${{ matrix.package.artifact_paths }}
+        BUILD_COMMAND: ${{ matrix.package.build_command }}
+        REQUIRED_TOOLS: ${{ matrix.package.required_tools }}
+      run: |
+        set -euo pipefail
+
+        if [ -z "${BUILD_COMMAND:-}" ]; then
+          echo "Missing matrix build_command for ${RUNNER_OS:-unknown runner OS}." >&2
+          exit 1
+        fi
+
+        if [ -z "${ARTIFACT_PATHS:-}" ]; then
+          echo "Missing matrix artifact_paths for ${RUNNER_OS:-unknown runner OS}." >&2
+          exit 1
+        fi
+
+        for path_entry in "${HOME}/.local/bin" "${HOME}/.cargo/bin" /opt/homebrew/bin /usr/local/bin; do
+          if [ -d "$path_entry" ]; then
+            export PATH="${path_entry}:${PATH}"
+          fi
+        done
+
+        for tool in $REQUIRED_TOOLS; do
+          if ! command -v "$tool" >/dev/null 2>&1; then
+            echo "Missing required tool: ${tool}" >&2
+            exit 1
+          fi
+        done
+    - name: Run build
+      shell: ${{ matrix.package.build_shell }}
+      run: ${{ matrix.package.build_command }}
+    - name: Validate release artifact
+      shell: bash
+      env:
+        ARTIFACT_PATHS: ${{ matrix.package.artifact_paths }}
+      run: |
+        set -euo pipefail
+
+        for artifact_path in $ARTIFACT_PATHS; do
+          if [ ! -f "$artifact_path" ]; then
+            echo "Release artifact does not exist or is not a file: ${artifact_path}" >&2
+            exit 1
+          fi
+
+          if [ ! -s "$artifact_path" ]; then
+            echo "Release artifact is empty: ${artifact_path}" >&2
+            exit 1
+          fi
+        done
+    - name: Checksum unpublished validation packages
+      shell: bash
+      env:
+        ARTIFACT_PATHS: ${{ matrix.package.artifact_paths }}
+      run: |
+        set -euo pipefail
+        for path in $ARTIFACT_PATHS; do
+          test -s "$path"
+          stat -f '%z bytes %N' "$path" 2>/dev/null || stat -c '%s bytes %n' "$path"
+          shasum -a 256 "$path"
+        done
+    timeout-minutes: 80
