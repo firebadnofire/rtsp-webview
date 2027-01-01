@@ -74,7 +74,7 @@ jobs:
               ditto -c -k --sequesterRsrc --keepParent "dist/macos/RTSP Viewer.app" "dist/releases/rtsp-viewer-macos-app.zip"
             artifact_paths: dist/releases/rtsp-viewer-macos-app.zip
           - name: Windows
-            runs_on: ubuntu-22.04
+            runs_on: ubuntu-latest
             build_shell: bash
             required_tools: base64 cargo cargo-tauri cargo-xwin curl git jq makensis node npm rustup zip clang-cl llvm-rc lld-link
             prepare_checkout_command: |
@@ -210,6 +210,10 @@ jobs:
               fi
               if ! command -v makensis >/dev/null 2>&1; then
                 echo "Missing NSIS compiler after installation: makensis" >&2
+                exit 1
+              fi
+              if ! dpkg -L nsis-common | grep -Fx '/usr/share/nsis/Include/Win/RestartManager.nsh' >/dev/null; then
+                echo "The Windows installer requires NSIS with Win/RestartManager.nsh." >&2
                 exit 1
               fi
               if ! command -v llvm-rc >/dev/null 2>&1; then
